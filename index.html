@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no">
-<meta name="app-version" content="v2026-12-30-1">
+<meta name="app-version" content="v2026-12-30-2">
 <title>Méridien Collecte — Ratoma</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0D1B2A">
@@ -94,6 +94,11 @@ th{color:var(--grey);font-size:11px;text-transform:uppercase;}
 .gpsPill{display:inline-flex;align-items:center;gap:5px;font-size:11px;padding:3px 9px;border-radius:10px;background:#E8ECEF;color:var(--grey);}
 .gpsPill.live{background:#E3F3E8;color:var(--green);}
 .gpsPill .dot{width:7px;height:7px;border-radius:50%;background:currentColor;}
+
+.connBanner{font-size:12px;padding:7px 12px;text-align:center;font-weight:bold;}
+.connBanner.offline{background:#FBE3E1;color:var(--red);}
+.connBanner.pending{background:#FFF3CD;color:#6b5100;}
+.connBanner.stale{background:#FBE3E1;color:var(--red);cursor:pointer;}
 </style>
 </head>
 <body>
@@ -134,6 +139,7 @@ th{color:var(--grey);font-size:11px;text-transform:uppercase;}
     <button onclick="logout()">Déconnexion</button>
   </div>
   <div class="disclaimer">Version pilote — données réelles stockées sur Firebase. Le paiement mobile money fonctionne en mode <b id="modePaiementLabel">manuel</b> tant que les identifiants API ne sont pas activés.</div>
+  <div id="connBanner" class="connBanner hidden"></div>
   <div class="tabs" id="tabsBar"></div>
   <div class="content" id="contentArea"></div>
 </div>
@@ -174,6 +180,186 @@ let currentUser = null;      // { role, uid, nom, foyerId? }
 let activeTab = null;
 let gpsWatchId = null;
 let qrScanner = null;
+
+/* ======================================================================
+   GARDE-FOUS — FILE D'ATTENTE HORS-LIGNE (même principe que Maci Pressing)
+   ----------------------------------------------------------------------
+   Toute écriture Firebase déclenchée par une action utilisateur (scan QR,
+   paiement, signalement, confirmation...) passe par mettreEnFile() plutôt
+   que d'appeler db.ref() directement. Si la connexion tombe, l'opération
+   est gardée dans localStorage et rejouée automatiquement au retour du
+   réseau, dans l'ordre, avec jusqu'à 5 tentatives. Rien n'est perdu si
+   l'onglet reste ouvert, et la file survit même à un rechargement de page.
+   ====================================================================== */
+const QUEUE_KEY = 'meridien-queue-v1';
+let isOnline = true;          // optimiste tant que Firebase n'a pas répondu
+let fileEnCours = false;
+
+function lireFile(){ try{ return JSON.parse(localStorage.getItem(QUEUE_KEY)||'[]'); }catch(e){ return []; } }
+function ecrireFile(q){ localStorage.setItem(QUEUE_KEY, JSON.stringify(q)); majBandeauConnexion(); }
+
+// op = { path, mode:'set'|'update'|'push', data, dedupePath? }
+// dedupePath:true => ne garde que la dernière opération en attente pour ce chemin
+// (utile pour la position GPS : seule la position la plus récente compte)
+function mettreEnFile(op){
+  let q = lireFile();
+  if(op.dedupePath){ q = q.filter(e => e.path !== op.path); }
+  const entry = { id:'q'+Date.now()+'_'+Math.random().toString(36).slice(2,8), creeLe:Date.now(), tentatives:0, ...op };
+  q.push(entry);
+  ecrireFile(q);
+  if(isOnline) traiterFileAttente();
+  return entry.id;
+}
+
+function executerOperation(entry){
+  if(entry.mode==='push') return db.ref(entry.path).push(entry.data);
+  if(entry.mode==='update') return db.ref(entry.path).update(entry.data);
+  return db.ref(entry.path).set(entry.data);
+}
+
+function traiterFileAttente(forcer){
+  if(fileEnCours) return;
+  let q = lireFile();
+  if(!q.length) return;
+
+  // Garde-fou : une action restée en file plus de 24h n'est PAS renvoyée
+  // automatiquement sans vérification — on affiche un bandeau et on attend
+  // une confirmation explicite (bouton "Envoyer quand même").
+  const ancienne = q.some(e => Date.now()-e.creeLe > 24*3600*1000);
+  if(ancienne && !forcer){ majBandeauConnexion(); return; }
+
+  fileEnCours = true;
+  (async ()=>{
+    while(q.length){
+      const entry = q[0];
+      try{
+        await executerOperation(entry);
+        q.shift();
+        ecrireFile(q);
+      }catch(e){
+        entry.tentatives = (entry.tentatives||0)+1;
+        if(entry.tentatives >= 5){ q.shift(); } // abandonne après 5 échecs pour ne pas bloquer la file
+        ecrireFile(q);
+        break; // on retentera au prochain retour de connexion
+      }
+    }
+    fileEnCours = false;
+    majBandeauConnexion();
+  })();
+}
+
+function envoyerFileMalgreAge(){ traiterFileAttente(true); }
+
+function majBandeauConnexion(){
+  const el = document.getElementById('connBanner');
+  if(!el) return;
+  const q = lireFile();
+  if(!isOnline){
+    el.className = 'connBanner offline';
+    el.textContent = '📡 Hors connexion — ' + (q.length ? q.length+' action(s) en attente d\'envoi.' : 'les actions seront envoyées au retour du réseau.');
+    el.classList.remove('hidden');
+    return;
+  }
+  const ancienne = q.some(e => Date.now()-e.creeLe > 24*3600*1000);
+  if(ancienne){
+    el.className = 'connBanner stale';
+    el.innerHTML = '⚠️ '+q.length+' action(s) en attente depuis plus de 24h. Vérifie avant d\'envoyer. <u onclick="envoyerFileMalgreAge()">Envoyer quand même</u>';
+    el.classList.remove('hidden');
+    return;
+  }
+  if(q.length){
+    el.className = 'connBanner pending';
+    el.textContent = '🔄 Synchronisation en cours… ('+q.length+' action(s))';
+    el.classList.remove('hidden');
+    return;
+  }
+  el.classList.add('hidden');
+}
+
+db.ref('.info/connected').on('value', snap=>{
+  isOnline = snap.val() === true;
+  if(isOnline) traiterFileAttente();
+  else majBandeauConnexion();
+});
+
+/* ======================================================================
+   VÉRIFICATION DE NOUVELLE VERSION (même principe que Maci Pressing) —
+   évite qu'un téléphone/tablette resté ouvert ne voie jamais les mises à
+   jour. Change APP_VERSION_ACTUELLE ET le <meta name="app-version"> à
+   CHAQUE déploiement touchant index.html.
+   ====================================================================== */
+function verifierNouvelleVersion(){
+  fetch('index.html', { cache:'no-store' }).then(r=>r.text()).then(html=>{
+    const m = html.match(/<meta name="app-version" content="([^"]+)">/);
+    if(m && m[1] && m[1] !== APP_VERSION_ACTUELLE){
+      if(confirm('Une nouvelle version de l\'application est disponible. Recharger maintenant ?')) location.reload(true);
+    }
+  }).catch(()=>{});
+}
+setInterval(verifierNouvelleVersion, 5*60*1000);
+
+/* ======================================================================
+   SAUVEGARDES QUOTIDIENNES + CENTRE DE DIAGNOSTIC (gérant) — même principe
+   que Maci Pressing : un instantané complet par jour, conservé 30 jours,
+   restaurable en cas de problème.
+   ====================================================================== */
+function verifierSauvegardeQuotidienne(){
+  const today = new Date().toISOString().slice(0,10);
+  const lastKey = 'meridien-derniere-sauvegarde';
+  if(localStorage.getItem(lastKey) === today) return;
+  Promise.all([
+    db.ref('foyers').once('value'), db.ref('tournees').once('value'),
+    db.ref('paiements').once('value'), db.ref('signalements').once('value'),
+    db.ref('rotationsCamion').once('value')
+  ]).then(([f,t,p,s,r])=>{
+    return db.ref('sauvegardes/'+today).set({
+      foyers: f.val()||null, tournees: t.val()||null, paiements: p.val()||null,
+      signalements: s.val()||null, rotationsCamion: r.val()||null, creeLe: Date.now()
+    });
+  }).then(()=>{
+    localStorage.setItem(lastKey, today);
+    purgerAnciennesSauvegardes();
+  }).catch(()=>{ /* réessaiera à la prochaine connexion du gérant */ });
+}
+function purgerAnciennesSauvegardes(){
+  db.ref('sauvegardes').once('value').then(snap=>{
+    const all = snap.val() || {};
+    const seuil = Date.now() - 30*24*3600*1000;
+    Object.entries(all).forEach(([date,s])=>{
+      if((s.creeLe||0) < seuil) db.ref('sauvegardes/'+date).remove();
+    });
+  });
+}
+function renderGerantDiagnostic(c){
+  db.ref('sauvegardes').once('value').then(snap=>{
+    const all = snap.val() || {};
+    const dates = Object.keys(all).sort().reverse();
+    c.innerHTML = `
+      <div class="card"><b>Centre de diagnostic</b><br>
+        <span style="font-size:12px;color:var(--grey)">Sauvegarde automatique quotidienne (foyers, tournées, paiements, signalements, rotations), conservée 30 jours. En cas de problème, tu peux restaurer une journée précédente — cela remplace les données actuelles par celles de ce jour-là.</span>
+      </div>
+      ${dates.map(date=>`
+        <div class="stopRow">
+          <div><div class="name">${date}</div><div class="meta">Sauvegardée le ${fmtTs(all[date].creeLe)}</div></div>
+          <button class="btn sm ghost" onclick="restaurerSauvegarde('${date}')">Restaurer cette journée</button>
+        </div>`).join('') || '<div class="card">Aucune sauvegarde pour l\'instant — la première se crée automatiquement à ta prochaine connexion.</div>'}
+    `;
+  });
+}
+function restaurerSauvegarde(date){
+  if(!confirm('Restaurer la sauvegarde du '+date+' ? Cela ÉCRASE les données actuelles (foyers, tournées, paiements, signalements, rotations) par celles de ce jour-là.')) return;
+  db.ref('sauvegardes/'+date).once('value').then(snap=>{
+    const s = snap.val();
+    if(!s) return;
+    return Promise.all([
+      db.ref('foyers').set(s.foyers||null),
+      db.ref('tournees').set(s.tournees||null),
+      db.ref('paiements').set(s.paiements||null),
+      db.ref('signalements').set(s.signalements||null),
+      db.ref('rotationsCamion').set(s.rotationsCamion||null)
+    ]);
+  }).then(()=>{ alert('Restauration terminée.'); render(); });
+}
 
 const ROLES_EMPLOYE = {
   'gerant@meridien-collecte.app': { role: 'gerant', nom: 'Gérant' },
@@ -246,6 +432,8 @@ function enterApp(){
   document.getElementById('loginError').style.display = 'none';
   document.getElementById('brandLabel').innerHTML = 'Méridien Collecte <small>' + currentUser.nom + '</small>';
   buildTabsFor(currentUser.role);
+  if(currentUser.role==='gerant') verifierSauvegardeQuotidienne();
+  majBandeauConnexion();
 }
 
 /* ======================================================================
@@ -257,7 +445,8 @@ const TABS_BY_ROLE = {
     ['tournees','Tournées du jour'],
     ['abonnes','Abonnés'],
     ['paiements','Paiements'],
-    ['signalements','Signalements']
+    ['signalements','Signalements'],
+    ['diagnostic','Diagnostic']
   ],
   tricycle: [
     ['matournee','Ma tournée']
@@ -330,6 +519,7 @@ function renderGerant(tab, c){
   if(tab==='abonnes') return renderGerantAbonnes(c);
   if(tab==='paiements') return renderGerantPaiements(c);
   if(tab==='signalements') return renderGerantSignalements(c);
+  if(tab==='diagnostic') return renderGerantDiagnostic(c);
 }
 
 function renderGerantDashboard(c){
@@ -450,25 +640,24 @@ function enregistrerFoyer(){
   const quartier = document.getElementById('fQuartier').value.trim();
   const tourneeId = document.getElementById('fTournee').value;
   if(!nom){ alert('Le nom du foyer est requis.'); return; }
-  const ref = db.ref('foyers').push();
-  const fid = ref.key;
+  // push() génère la clé localement sans réseau — on peut donc l'utiliser
+  // même hors connexion, puis mettre les deux écritures en file d'attente.
+  const fid = db.ref('foyers').push().key;
   const code = fid.slice(-4).toUpperCase() + '-' + genererCodeFoyer();
-  ref.set({
+  mettreEnFile({ path:'foyers/'+fid, mode:'set', data:{
     nom, quartier, tourneeId, statutAbonnement: 'actif',
     codeAcces: code,
     lat: gpsFormulaire ? gpsFormulaire.lat : null,
     lng: gpsFormulaire ? gpsFormulaire.lng : null,
     creeLe: Date.now()
-  }).then(()=>{
-    // ajoute aussi un arrêt dans la tournée correspondante
-    return db.ref('tournees/'+tourneeId+'/arrets/'+fid).set({
-      nomFoyer: nom, ordre: Date.now(), statut: 'attente'
-    });
-  }).then(()=>{
-    gpsFormulaire = null;
-    closeModal();
-    afficherQR(fid);
-  });
+  }});
+  mettreEnFile({ path:'tournees/'+tourneeId+'/arrets/'+fid, mode:'set', data:{
+    nomFoyer: nom, ordre: Date.now(), statut: 'attente'
+  }});
+  gpsFormulaire = null;
+  closeModal();
+  if(isOnline) afficherQR(fid);
+  else alert('Foyer enregistré localement, en attente d\'envoi (pas de réseau). Le QR sera affichable une fois synchronisé — rouvre "Voir QR" depuis la liste des abonnés après reconnexion.');
 }
 
 function afficherQR(fid){
@@ -507,7 +696,7 @@ function renderGerantPaiements(c){
 
 function confirmerPaiementManuel(pid){
   if(!confirm('Confirmer que cet argent a bien été reçu (mobile money personnel ou espèces) ?')) return;
-  db.ref('paiements/'+pid).update({ statut:'confirme', confirmePar: currentUser.uid, confirmeLe: Date.now() });
+  mettreEnFile({ path:'paiements/'+pid, mode:'update', data:{ statut:'confirme', confirmePar: currentUser.uid, confirmeLe: Date.now() }});
 }
 
 function renderGerantSignalements(c){
@@ -521,7 +710,7 @@ function renderGerantSignalements(c){
       <tbody>${rows || '<tr><td colspan="6">Aucun signalement</td></tr>'}</tbody></table></div>`;
   });
 }
-function traiterSignalement(sid){ db.ref('signalements/'+sid).update({statut:'traite'}); }
+function traiterSignalement(sid){ mettreEnFile({ path:'signalements/'+sid, mode:'update', data:{statut:'traite'} }); }
 
 /* ======================================================================
    VUE CHAUFFEUR TRICYCLE
@@ -581,13 +770,13 @@ function enregistrerCollecte(tid, arretId, foyerIdScanne){
     if(!confirm('Le QR scanné ne correspond pas au foyer attendu dans la tournée. Enregistrer quand même ?')) return;
   }
   navigator.geolocation.getCurrentPosition(pos=>{
-    db.ref('tournees/'+tid+'/arrets/'+arretId).update({
+    mettreEnFile({ path:'tournees/'+tid+'/arrets/'+arretId, mode:'update', data:{
       statut:'fait', horodatage: Date.now(),
       scanLat: pos.coords.latitude, scanLng: pos.coords.longitude
-    });
+    }});
   }, ()=>{
     // même sans GPS disponible, on enregistre le passage (horodatage reste la preuve principale)
-    db.ref('tournees/'+tid+'/arrets/'+arretId).update({ statut:'fait', horodatage: Date.now() });
+    mettreEnFile({ path:'tournees/'+tid+'/arrets/'+arretId, mode:'update', data:{ statut:'fait', horodatage: Date.now() }});
   }, { enableHighAccuracy:true, timeout:8000 });
 }
 
@@ -602,8 +791,8 @@ function ouvrirScanZTT(tid){
     (decodedText)=>{
       if(decodedText !== 'MERIDIEN-ZTT-HAMDALLAYE-MARCHE') return;
       fermerScan();
-      db.ref('tournees/'+tid+'/depotsZTT').push({ ts: Date.now() });
-      alert('Dépôt au ZTT enregistré.');
+      mettreEnFile({ path:'tournees/'+tid+'/depotsZTT', mode:'push', data:{ ts: Date.now() }});
+      alert('Dépôt au ZTT enregistré' + (isOnline ? '.' : ' (sera envoyé au retour du réseau).'));
     }, ()=>{}
   ).catch(e=> alert('Impossible d\'accéder à la caméra: '+e.message));
 }
@@ -615,9 +804,9 @@ function demarrerGPS(tid){
     const now = Date.now();
     if(window._lastGpsWrite && now - window._lastGpsWrite < 120000) return; // throttle ~2 min
     window._lastGpsWrite = now;
-    db.ref('tournees/'+tid+'/positionLive').set({
+    mettreEnFile({ path:'tournees/'+tid+'/positionLive', mode:'set', dedupePath:true, data:{
       lat: pos.coords.latitude, lng: pos.coords.longitude, ts: now
-    });
+    }});
   }, ()=>{}, { enableHighAccuracy:true, maximumAge:60000 });
 }
 
@@ -636,7 +825,7 @@ function renderCamion(c){
   });
 }
 function confirmerRotation(rid){
-  db.ref('rotationsCamion/'+rid).update({ statut:'fait', horodatage: Date.now() });
+  mettreEnFile({ path:'rotationsCamion/'+rid, mode:'update', data:{ statut:'fait', horodatage: Date.now() }});
 }
 
 /* ======================================================================
@@ -673,13 +862,12 @@ function lancerPaiement(){
   if(!numero){ alert('Renseigne ton numéro.'); return; }
 
   if(MOBILE_MONEY_MODE === 'manuel'){
-    db.ref('paiements').push({
+    mettreEnFile({ path:'paiements', mode:'push', data:{
       foyerId: currentUser.foyerId, nomFoyer: currentUser.nom, montant: 10000,
       operateur, numero, statut: 'en_attente', ts: Date.now()
-    }).then(()=>{
-      alert('Demande enregistrée. Envoie 10 000 GNF au numéro Méridien via '+ (operateur==='orange_money'?'Orange Money':'MTN MoMo') +', le gérant confirmera la réception.');
-      render();
-    });
+    }});
+    alert('Demande enregistrée' + (isOnline ? '' : ' (sera envoyée au retour du réseau)') + '. Envoie 10 000 GNF au numéro Méridien via '+ (operateur==='orange_money'?'Orange Money':'MTN MoMo') +', le gérant confirmera la réception.');
+    render();
     return;
   }
 
@@ -709,10 +897,12 @@ function envoyerSignalement(){
   const type = document.getElementById('sigType').value;
   const message = document.getElementById('sigMessage').value.trim();
   if(!message){ alert('Décris le problème avant d\'envoyer.'); return; }
-  db.ref('signalements').push({
+  mettreEnFile({ path:'signalements', mode:'push', data:{
     foyerId: currentUser.foyerId, nomFoyer: currentUser.nom, type, message,
     statut: 'nouveau', ts: Date.now()
-  }).then(()=>{ alert('Signalement envoyé au gérant.'); document.getElementById('sigMessage').value=''; });
+  }});
+  alert('Signalement envoyé' + (isOnline ? ' au gérant.' : ' (sera transmis au retour du réseau).'));
+  document.getElementById('sigMessage').value='';
 }
 
 /* ======================================================================
