@@ -1,0 +1,40 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "foyers": {
+      ".read": "auth != null",
+      "$foyerId": {
+        ".write": "auth != null && (root.child('clientAccess').child(auth.uid).val() == $foyerId || !root.child('clientAccess').child(auth.uid).exists())"
+      }
+    },
+
+    "tournees": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
+    "rotationsCamion": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
+    "paiements": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
+    "signalements": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
+    "clientAccess": {
+      "$uid": {
+        ".read": "auth != null && auth.uid == $uid",
+        ".write": false
+      }
+    }
+  }
+}
