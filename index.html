@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no">
-<meta name="app-version" content="v2026-12-30-2">
+<meta name="app-version" content="v2026-12-31-1">
 <title>Méridien Collecte — Ratoma</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0D1B2A">
@@ -43,7 +43,8 @@ input,select,textarea{font-family:inherit;}
 .loginError{color:var(--red);font-size:13px;margin-top:10px;display:none;}
 
 /* ---- App shell ---- */
-#appView{min-height:100vh;display:flex;flex-direction:column;}
+#appView{min-height:100vh;display:flex;}
+.mainCol{flex:1;display:flex;flex-direction:column;min-width:0;}
 .topbar{background:var(--navy);color:#fff;padding:12px 18px;display:flex;align-items:center;justify-content:space-between;}
 .topbar .brand{font-weight:bold;font-size:15px;}
 .topbar .brand small{display:block;font-weight:normal;font-size:11px;color:#cbd3dc;}
@@ -53,6 +54,21 @@ input,select,textarea{font-family:inherit;}
 .tabs button{flex:0 0 auto;background:none;border:none;padding:12px 16px;font-size:13px;font-weight:bold;color:var(--grey);border-bottom:3px solid transparent;}
 .tabs button.active{color:var(--navy);border-bottom-color:var(--gold);}
 .content{flex:1;padding:16px;max-width:900px;margin:0 auto;width:100%;}
+
+/* ---- Sidebar (gérant) ---- */
+.sidebar{width:220px;flex:0 0 220px;background:var(--navy);color:#fff;padding:14px 10px;overflow-y:auto;}
+.sidebar .brandBox{padding:6px 10px 16px;margin-bottom:8px;border-bottom:1px solid rgba(255,255,255,.15);}
+.sidebar .brandBox .nm{font-weight:bold;font-size:15px;}
+.sidebar .brandBox .rl{font-size:11px;color:#cbd3dc;margin-top:2px;}
+.sidebar .navItem{display:block;width:100%;text-align:left;background:none;border:none;color:#cbd3dc;padding:10px 12px;font-size:13px;border-radius:6px;margin-bottom:3px;}
+.sidebar .navItem:hover{background:rgba(255,255,255,.08);}
+.sidebar .navItem.active{background:var(--gold);color:#fff;font-weight:bold;}
+.sidebar .navDeconnexion{margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,.15);}
+.sidebar .navDeconnexion button{width:100%;background:transparent;border:1px solid #fff;color:#fff;padding:8px;border-radius:5px;font-size:12px;}
+
+.pageHeader{padding:16px 16px 0;max-width:900px;margin:0 auto;width:100%;}
+.pageHeader h2{margin:0 0 2px;font-size:19px;color:var(--navy);}
+.pageHeader .sub{font-size:12px;color:var(--grey);text-transform:capitalize;}
 
 .card{background:#fff;border-radius:10px;padding:16px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,.08);}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-bottom:14px;}
@@ -134,14 +150,18 @@ th{color:var(--grey);font-size:11px;text-transform:uppercase;}
 
 <!-- ================= APP ================= -->
 <div id="appView" class="hidden">
-  <div class="topbar">
-    <div class="brand" id="brandLabel">Méridien Collecte</div>
-    <button onclick="logout()">Déconnexion</button>
+  <div id="sidebarGerant" class="sidebar hidden"></div>
+  <div class="mainCol">
+    <div class="topbar">
+      <div class="brand" id="brandLabel">Méridien Collecte</div>
+      <button onclick="logout()">Déconnexion</button>
+    </div>
+    <div class="disclaimer">Version pilote — données réelles stockées sur Firebase. Le paiement mobile money fonctionne en mode <b id="modePaiementLabel">manuel</b> tant que les identifiants API ne sont pas activés.</div>
+    <div id="connBanner" class="connBanner hidden"></div>
+    <div class="tabs" id="tabsBar"></div>
+    <div class="pageHeader" id="pageHeader"></div>
+    <div class="content" id="contentArea"></div>
   </div>
-  <div class="disclaimer">Version pilote — données réelles stockées sur Firebase. Le paiement mobile money fonctionne en mode <b id="modePaiementLabel">manuel</b> tant que les identifiants API ne sont pas activés.</div>
-  <div id="connBanner" class="connBanner hidden"></div>
-  <div class="tabs" id="tabsBar"></div>
-  <div class="content" id="contentArea"></div>
 </div>
 
 <!-- Modal générique -->
@@ -163,7 +183,7 @@ const firebaseConfig = {
   messagingSenderId: "231204293202",
   appId: "1:231204293202:web:4511cd9b4c22a388c86d8b"
 };
-const APP_VERSION_ACTUELLE = "v2026-12-30-1";
+const APP_VERSION_ACTUELLE = "v2026-12-31-1";
 const MOBILE_MONEY_MODE = "manuel"; // "manuel" ou "api" — basculer une fois les identifiants Orange Money/MTN MoMo testés en sandbox
 
 firebase.initializeApp(firebaseConfig);
@@ -445,14 +465,19 @@ const TABS_BY_ROLE = {
     ['tournees','Tournées du jour'],
     ['abonnes','Abonnés'],
     ['paiements','Paiements'],
+    ['camionvue','Suivi camion'],
     ['signalements','Signalements'],
+    ['equipe','Équipe'],
+    ['moncompte','Mon compte'],
     ['diagnostic','Diagnostic']
   ],
   tricycle: [
-    ['matournee','Ma tournée']
+    ['matournee','Ma tournée'],
+    ['moncompte','Mon compte']
   ],
   camion: [
-    ['rotations','Mes rotations']
+    ['rotations','Mes rotations'],
+    ['moncompte','Mon compte']
   ],
   client: [
     ['moncompte','Mon compte'],
@@ -460,25 +485,48 @@ const TABS_BY_ROLE = {
   ]
 };
 
+function libelleRole(r){ return {gerant:'Gérant', tricycle:'Chauffeur tricycle', camion:'Chauffeur camion', client:'Ménage abonné'}[r] || r; }
+
 function buildTabsFor(role){
   const bar = document.getElementById('tabsBar');
-  bar.innerHTML = '';
+  const sidebar = document.getElementById('sidebarGerant');
   const tabs = TABS_BY_ROLE[role] || [];
-  tabs.forEach(([key,label],i)=>{
-    const b = document.createElement('button');
-    b.textContent = label;
-    b.onclick = ()=> setActiveTab(key);
-    b.id = 'tabbtn_'+key;
-    bar.appendChild(b);
-  });
+
+  if(role === 'gerant'){
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    sidebar.classList.remove('hidden');
+    sidebar.innerHTML =
+      '<div class="brandBox"><div class="nm">Méridien Collecte</div><div class="rl">'+esc(libelleRole(role))+' — Hamdallaye</div></div>' +
+      tabs.map(([key,label])=>'<button class="navItem" id="navbtn_'+key+'" onclick="setActiveTab(\''+key+'\')">'+esc(label)+'</button>').join('');
+  } else {
+    sidebar.classList.add('hidden');
+    sidebar.innerHTML = '';
+    bar.classList.remove('hidden');
+    bar.innerHTML = '';
+    tabs.forEach(([key,label])=>{
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.onclick = ()=> setActiveTab(key);
+      b.id = 'tabbtn_'+key;
+      bar.appendChild(b);
+    });
+  }
   setActiveTab(tabs[0][0]);
 }
 
 function setActiveTab(key){
   activeTab = key;
   document.querySelectorAll('#tabsBar button').forEach(b=>b.classList.remove('active'));
-  const btn = document.getElementById('tabbtn_'+key);
+  document.querySelectorAll('#sidebarGerant .navItem').forEach(b=>b.classList.remove('active'));
+  const btn = document.getElementById('tabbtn_'+key) || document.getElementById('navbtn_'+key);
   if(btn) btn.classList.add('active');
+  const header = document.getElementById('pageHeader');
+  if(header){
+    const labelTxt = btn ? btn.textContent : '';
+    const now = new Date();
+    header.innerHTML = '<h2>'+esc(labelTxt)+'</h2><div class="sub">'+esc(now.toLocaleDateString('fr-FR',{weekday:'long', day:'numeric', month:'long', year:'numeric'}))+'</div>';
+  }
   render();
 }
 
@@ -486,8 +534,8 @@ function render(){
   const c = document.getElementById('contentArea');
   c.innerHTML = '<p style="color:#888">Chargement…</p>';
   if(currentUser.role==='gerant') renderGerant(activeTab, c);
-  else if(currentUser.role==='tricycle') renderTricycle(c);
-  else if(currentUser.role==='camion') renderCamion(c);
+  else if(currentUser.role==='tricycle'){ if(activeTab==='moncompte') renderMonCompte(c); else renderTricycle(c); }
+  else if(currentUser.role==='camion'){ if(activeTab==='moncompte') renderMonCompte(c); else renderCamion(c); }
   else if(currentUser.role==='client') renderClient(activeTab, c);
 }
 
@@ -518,7 +566,10 @@ function renderGerant(tab, c){
   if(tab==='tournees') return renderGerantTournees(c);
   if(tab==='abonnes') return renderGerantAbonnes(c);
   if(tab==='paiements') return renderGerantPaiements(c);
+  if(tab==='camionvue') return renderGerantCamionVue(c);
   if(tab==='signalements') return renderGerantSignalements(c);
+  if(tab==='equipe') return renderGerantEquipe(c);
+  if(tab==='moncompte') return renderMonCompte(c);
   if(tab==='diagnostic') return renderGerantDiagnostic(c);
 }
 
@@ -526,32 +577,97 @@ function renderGerantDashboard(c){
   Promise.all([
     db.ref('foyers').once('value'),
     db.ref('tournees').once('value'),
-    db.ref('paiements').once('value')
-  ]).then(([foyersSnap, tourneesSnap, paiementsSnap])=>{
+    db.ref('paiements').once('value'),
+    db.ref('rotationsCamion').once('value'),
+    db.ref('signalements').once('value')
+  ]).then(([foyersSnap, tourneesSnap, paiementsSnap, rotationsSnap, sigSnap])=>{
     const foyers = foyersSnap.val() || {};
     const tournees = tourneesSnap.val() || {};
     const paiements = paiementsSnap.val() || {};
+    const rotations = rotationsSnap.val() || {};
+    const signalements = sigSnap.val() || {};
+
     const nbFoyers = Object.keys(foyers).length;
     const nbActifs = Object.values(foyers).filter(f=>f.statutAbonnement==='actif').length;
     const tauxRecouvrement = nbFoyers ? Math.round(100*nbActifs/nbFoyers) : 0;
+
+    const debutJour = new Date(); debutJour.setHours(0,0,0,0);
+    const tsJour = debutJour.getTime();
+
     let nbArretsFaits=0, nbArretsTotal=0;
-    Object.values(tournees).forEach(t=>{
+    const alertesTricycle = [];
+    Object.entries(tournees).forEach(([tid,t])=>{
       const arrets = t.arrets ? Object.values(t.arrets) : [];
       nbArretsTotal += arrets.length;
-      nbArretsFaits += arrets.filter(a=>a.statut==='fait').length;
+      const faitsAujourdhui = arrets.filter(a=>a.statut==='fait' && (a.horodatage||0) >= tsJour);
+      nbArretsFaits += faitsAujourdhui.length;
+      const live = t.positionLive;
+      const actifAujourdhui = (live && live.ts >= tsJour) || faitsAujourdhui.length>0;
+      if(!actifAujourdhui) alertesTricycle.push(t.nom || tid);
     });
-    const revenuMois = Object.values(paiements).filter(p=>p.statut==='confirme')
-      .reduce((s,p)=>s+(p.montant||0),0);
+
+    const rotationsArr = Object.values(rotations);
+    const rotationsFaitesAuj = rotationsArr.filter(r=>r.statut==='fait' && (r.horodatage||0)>=tsJour).length;
+    const camionActifAuj = rotationsArr.length===0 ? true : rotationsArr.some(r=>r.statut==='fait' && (r.horodatage||0)>=tsJour);
+
+    const revenuConfirmeTotal = Object.values(paiements).filter(p=>p.statut==='confirme').reduce((s,p)=>s+(p.montant||0),0);
+    const maintenant = new Date();
+    const revenuMoisEnCours = Object.values(paiements).filter(p=>{
+      if(p.statut!=='confirme') return false;
+      const d = new Date(p.ts);
+      return d.getMonth()===maintenant.getMonth() && d.getFullYear()===maintenant.getFullYear();
+    }).reduce((s,p)=>s+(p.montant||0),0);
+
+    const impayes = Object.values(paiements).filter(p=>p.statut==='en_attente').length;
+    const sigOuverts = Object.values(signalements).filter(s=>s.statut!=='traite').length;
+
+    // Paiements confirmés — 7 derniers jours
+    const jours = [];
+    for(let i=6;i>=0;i--){
+      const d = new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()-i);
+      jours.push({ label: d.toLocaleDateString('fr-FR',{weekday:'short'}), ts: d.getTime() });
+    }
+    const montantsParJour = jours.map((j,idx)=>{
+      const debut = j.ts, fin = idx<jours.length-1 ? jours[idx+1].ts : debut+86400000;
+      return Object.values(paiements).filter(p=>p.statut==='confirme' && p.ts>=debut && p.ts<fin).reduce((s,p)=>s+(p.montant||0),0);
+    });
+    const maxMontant = Math.max(1, ...montantsParJour);
+
+    let alerteHtml = '';
+    const items = [...alertesTricycle.map(n=>'Tricycle « '+esc(n)+' »'), !camionActifAuj ? 'Camion' : null].filter(Boolean);
+    if(items.length){
+      alerteHtml = '<div class="card" style="background:#FFF3CD;border:1px solid #f0d78c;">'+
+        '⚠️ Pas encore de collecte enregistrée aujourd\'hui : <b>'+items.join(', ')+'</b>. Pense à vérifier avec l\'équipe.'+
+        '</div>';
+    }
+
+    const barsHtml = jours.map((j,idx)=>{
+      const h = Math.max(4, Math.round(100*montantsParJour[idx]/maxMontant));
+      return '<div style="flex:1;text-align:center;">'+
+        '<div style="font-size:10px;color:var(--grey);margin-bottom:4px;">'+(montantsParJour[idx]?fmtGNF(montantsParJour[idx]):'')+'</div>'+
+        '<div style="background:var(--gold);height:'+h+'px;border-radius:4px 4px 0 0;"></div>'+
+        '<div style="font-size:11px;color:var(--grey);margin-top:4px;text-transform:capitalize;">'+esc(j.label)+'</div>'+
+        '</div>';
+    }).join('');
 
     c.innerHTML = `
+      ${alerteHtml}
       <div class="kpis">
         <div class="kpi"><div class="v">${nbFoyers}</div><div class="l">Foyers enregistrés</div></div>
         <div class="kpi"><div class="v">${tauxRecouvrement}%</div><div class="l">Taux d'abonnement actif</div></div>
         <div class="kpi"><div class="v">${nbArretsFaits}/${nbArretsTotal}</div><div class="l">Arrêts collectés aujourd'hui</div></div>
-        <div class="kpi"><div class="v">${fmtGNF(revenuMois)}</div><div class="l">Paiements confirmés (cumul)</div></div>
+        <div class="kpi"><div class="v">${rotationsFaitesAuj}/${rotationsArr.length}</div><div class="l">Rotations camion aujourd'hui</div></div>
+        <div class="kpi"><div class="v">${fmtGNF(revenuMoisEnCours)}</div><div class="l">Paiements confirmés ce mois</div></div>
+        <div class="kpi"><div class="v">${impayes}</div><div class="l">Paiements en attente</div></div>
+        <div class="kpi"><div class="v">${sigOuverts}</div><div class="l">Signalements ouverts</div></div>
+        <div class="kpi"><div class="v">${fmtGNF(revenuConfirmeTotal)}</div><div class="l">Paiements confirmés (cumul)</div></div>
       </div>
       <div class="card">
-        <b>Rappel</b> — ce tableau se met à jour dès qu'un chauffeur scanne un foyer ou qu'un paiement est confirmé. Aucune donnée n'est simulée : tout vient de la base Firebase réelle.
+        <h3 style="margin-top:0">Paiements confirmés — 7 derniers jours</h3>
+        <div style="display:flex;align-items:flex-end;gap:8px;height:120px;">${barsHtml}</div>
+      </div>
+      <div class="card">
+        <b>Rappel</b> — ce tableau se met à jour dès qu'un chauffeur scanne un foyer, qu'une rotation camion est confirmée, ou qu'un paiement est confirmé. Aucune donnée n'est simulée : tout vient de la base Firebase réelle.
       </div>`;
   }).catch(e=> c.innerHTML = '<div class="card">Erreur de chargement : '+esc(e.message)+'</div>');
 }
@@ -711,6 +827,108 @@ function renderGerantSignalements(c){
   });
 }
 function traiterSignalement(sid){ mettreEnFile({ path:'signalements/'+sid, mode:'update', data:{statut:'traite'} }); }
+
+function renderGerantCamionVue(c){
+  db.ref('rotationsCamion').on('value', snap=>{
+    const rotations = snap.val() || {};
+    const rows = Object.entries(rotations).sort((a,b)=>(a[1].ordre||0)-(b[1].ordre||0));
+    const nbFaites = rows.filter(([,r])=>r.statut==='fait').length;
+    c.innerHTML = `
+      <div class="card">
+        <button class="btn gold" onclick="ouvrirFormulaireRotation()">+ Nouvelle rotation prévue</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">Rotations du jour (${nbFaites}/${rows.length} terminées)</h3>
+        ${rows.map(([rid,r])=>`
+          <div class="stopRow">
+            <div><div class="name">${esc(r.libelle||rid)}</div><div class="meta">${r.statut==='fait' ? 'Terminée '+fmtTs(r.horodatage) : 'Prévue'}</div></div>
+            <span class="badge ${r.statut==='fait'?'ok':'wait'}">${r.statut==='fait'?'Fait':'À faire'}</span>
+          </div>`).join('') || '<p style="color:var(--grey);font-size:13px">Aucune rotation programmée pour l\'instant.</p>'}
+      </div>`;
+  });
+}
+
+function ouvrirFormulaireRotation(){
+  openModal(`
+    <h3>Nouvelle rotation camion</h3>
+    <div class="formRow"><label>Libellé</label><input id="rLibelle" placeholder="ex: ZTT Hamdallaye-Marché → Baritode"></div>
+    <button class="btn primary" style="width:100%" onclick="enregistrerRotation()">Enregistrer</button>
+    <button class="btn ghost" style="width:100%;margin-top:8px" onclick="closeModal()">Annuler</button>
+  `);
+}
+function enregistrerRotation(){
+  const libelle = document.getElementById('rLibelle').value.trim();
+  if(!libelle){ alert('Le libellé est requis.'); return; }
+  const rid = db.ref('rotationsCamion').push().key;
+  mettreEnFile({ path:'rotationsCamion/'+rid, mode:'set', data:{ libelle, ordre: Date.now(), statut:'attente' }});
+  closeModal();
+}
+
+function renderGerantEquipe(c){
+  const rows = Object.entries(ROLES_EMPLOYE).map(([email,meta])=>`
+    <tr><td>${esc(meta.nom)}</td><td>${esc(libelleRole(meta.role))}</td><td>${esc(email)}</td></tr>`).join('');
+  c.innerHTML = `
+    <div class="card">
+      <h3 style="margin-top:0">Équipe (${Object.keys(ROLES_EMPLOYE).length} comptes)</h3>
+      <table><thead><tr><th>Nom</th><th>Rôle</th><th>Email</th></tr></thead><tbody>${rows}</tbody></table>
+    </div>
+    <div class="card">
+      <b>Comment changer un mot de passe</b>
+      <p style="font-size:13px;color:var(--grey)">Chaque employé change lui-même son mot de passe depuis son compte, onglet <b>« Mon compte »</b> — il lui faut son mot de passe actuel.</p>
+      <p style="font-size:13px;color:var(--grey)">Pour des raisons de sécurité Firebase, le gérant ne peut pas changer directement le mot de passe d'un AUTRE compte depuis cette appli : cela nécessiterait une fonction serveur (Cloud Function), qui suppose de passer au plan Firebase payant (Blaze) — volontairement différé pour l'instant.</p>
+      <p style="font-size:13px;color:var(--grey)">En cas de mot de passe oublié : le gérant peut le réinitialiser temporairement depuis la <a href="https://console.firebase.google.com/" target="_blank" rel="noopener">console Firebase</a> (Authentication → sélectionner le compte → Réinitialiser le mot de passe), puis communiquer le nouveau mot de passe à l'employé pour qu'il le change ensuite lui-même ici.</p>
+    </div>`;
+}
+
+function renderMonCompte(c){
+  const email = (auth.currentUser && auth.currentUser.email) || '';
+  c.innerHTML = `
+    <div class="card">
+      <h3 style="margin-top:0">Mon compte</h3>
+      <p style="font-size:14px">
+        <b>Nom :</b> ${esc(currentUser.nom)}<br>
+        <b>Email :</b> ${esc(email)}<br>
+        <b>Rôle :</b> ${esc(libelleRole(currentUser.role))}
+      </p>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Changer mon mot de passe</h3>
+      <div class="formRow"><label>Mot de passe actuel</label><input type="password" id="mdpActuel"></div>
+      <div class="formRow"><label>Nouveau mot de passe (8 caractères min.)</label><input type="password" id="mdpNouveau"></div>
+      <div class="formRow"><label>Confirmer le nouveau mot de passe</label><input type="password" id="mdpConfirm"></div>
+      <div id="mdpMsg" style="font-size:12px;margin-bottom:8px;"></div>
+      <button class="btn primary" style="width:100%" onclick="changerMonMotDePasse()">Mettre à jour le mot de passe</button>
+    </div>`;
+}
+
+function changerMonMotDePasse(){
+  const actuel = document.getElementById('mdpActuel').value;
+  const nouveau = document.getElementById('mdpNouveau').value;
+  const confirmNouveau = document.getElementById('mdpConfirm').value;
+  const msg = document.getElementById('mdpMsg');
+
+  if(!actuel || !nouveau || !confirmNouveau){ msg.style.color='var(--red)'; msg.textContent='Remplis tous les champs.'; return; }
+  if(nouveau.length < 8){ msg.style.color='var(--red)'; msg.textContent='Le nouveau mot de passe doit faire au moins 8 caractères.'; return; }
+  if(nouveau !== confirmNouveau){ msg.style.color='var(--red)'; msg.textContent='Les deux nouveaux mots de passe ne correspondent pas.'; return; }
+  if(!isOnline){ msg.style.color='var(--red)'; msg.textContent='Connexion internet requise pour changer le mot de passe.'; return; }
+
+  msg.style.color='var(--grey)'; msg.textContent='Vérification en cours…';
+  const user = auth.currentUser;
+  const cred = firebase.auth.EmailAuthProvider.credential(user.email, actuel);
+  user.reauthenticateWithCredential(cred)
+    .then(()=> user.updatePassword(nouveau))
+    .then(()=>{
+      msg.style.color='var(--green)';
+      msg.textContent='Mot de passe changé avec succès.';
+      document.getElementById('mdpActuel').value='';
+      document.getElementById('mdpNouveau').value='';
+      document.getElementById('mdpConfirm').value='';
+    })
+    .catch(e=>{
+      msg.style.color='var(--red)';
+      msg.textContent = (e.code==='auth/wrong-password' || e.code==='auth/invalid-credential') ? 'Mot de passe actuel incorrect.' : ('Échec : '+e.message);
+    });
+}
 
 /* ======================================================================
    VUE CHAUFFEUR TRICYCLE
