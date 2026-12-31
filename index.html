@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no">
-<meta name="app-version" content="v2026-12-31-1">
+<meta name="app-version" content="v2026-12-31-2">
 <title>Méridien Collecte — Ratoma</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0D1B2A">
@@ -183,13 +183,20 @@ const firebaseConfig = {
   messagingSenderId: "231204293202",
   appId: "1:231204293202:web:4511cd9b4c22a388c86d8b"
 };
-const APP_VERSION_ACTUELLE = "v2026-12-31-1";
+const APP_VERSION_ACTUELLE = "v2026-12-31-2";
 const MOBILE_MONEY_MODE = "manuel"; // "manuel" ou "api" — basculer une fois les identifiants Orange Money/MTN MoMo testés en sandbox
 
 firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
 const db = firebase.database();
 const functions = firebase.functions();
+
+// Instance Firebase secondaire (même pattern que Maci Pressing) : permet au gérant
+// de créer un nouveau compte employé sans se faire déconnecter lui-même au passage
+// (createUserWithEmailAndPassword connecte automatiquement le compte créé sur
+// l'instance qui l'a appelé — on utilise donc une instance jetable pour ça).
+const firebaseAppSecondaire = firebase.initializeApp(firebaseConfig, "Secondaire");
+const authSecondaire = firebaseAppSecondaire.auth();
 
 document.getElementById('modePaiementLabel').textContent = MOBILE_MONEY_MODE;
 
@@ -381,12 +388,46 @@ function restaurerSauvegarde(date){
   }).then(()=>{ alert('Restauration terminée.'); render(); });
 }
 
-const ROLES_EMPLOYE = {
+// Utilisée UNE SEULE FOIS pour amorcer la base (migrerEmployesVersBase) la première
+// fois qu'un gérant se connecte après cette mise à jour. Après ça, la liste réelle
+// des employés vit dans Firebase (chemin "employes"), plus ici — voir plus bas.
+const ROLES_EMPLOYE_SEED = {
   'gerant@meridien-collecte.app': { role: 'gerant', nom: 'Gérant' },
   'tricycle1@meridien-collecte.app': { role: 'tricycle', tourneeId: 'T1', nom: 'Chauffeur Tricycle 1' },
   'tricycle2@meridien-collecte.app': { role: 'tricycle', tourneeId: 'T2', nom: 'Chauffeur Tricycle 2' },
   'camion@meridien-collecte.app': { role: 'camion', nom: 'Chauffeur Camion' }
 };
+
+/* ======================================================================
+   ÉQUIPE — stockée dans Firebase ("employes"), gérée depuis l'app
+   (ajout/modification/suppression par le gérant), plutôt que codée en dur.
+   ====================================================================== */
+function trouverEmployeParEmail(email){
+  return db.ref('employes').orderByChild('authEmail').equalTo(email).once('value').then(snap=>{
+    let trouve = null;
+    snap.forEach(child=>{ trouve = { ...child.val(), empId: child.key }; });
+    return trouve;
+  });
+}
+
+function migrerEmployesVersBase(){
+  db.ref('employes').once('value').then(snap=>{
+    if(snap.exists()) return; // déjà migré, rien à faire
+    const updates = {};
+    Object.entries(ROLES_EMPLOYE_SEED).forEach(([email,meta])=>{
+      const id = db.ref('employes').push().key;
+      updates[id] = { nom: meta.nom, role: meta.role, tourneeId: meta.tourneeId || null, tel: null, authEmail: email, creeLe: Date.now() };
+    });
+    db.ref('employes').set(updates).catch(()=>{});
+  });
+}
+
+function normaliserPourEmail(nom){
+  return (nom||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'') || 'employe';
+}
+function genererAuthEmail(nom){
+  return normaliserPourEmail(nom) + '-' + Math.random().toString(36).slice(2,7) + '@meridien-collecte.app';
+}
 
 /* ======================================================================
    LOGIN / LOGOUT
@@ -410,12 +451,17 @@ async function loginEmploye(){
   if(!email || !pass){ showLoginError('Renseigne l\'email et le mot de passe.'); return; }
   try{
     const cred = await auth.signInWithEmailAndPassword(email, pass);
-    const meta = ROLES_EMPLOYE[email];
-    if(!meta){ showLoginError('Ce compte n\'est pas reconnu comme un rôle employé de cette appli.'); return; }
-    currentUser = { uid: cred.user.uid, role: meta.role, nom: meta.nom, tourneeId: meta.tourneeId || null };
+    let meta = await trouverEmployeParEmail(email);
+    if(!meta){
+      const seed = ROLES_EMPLOYE_SEED[email];
+      if(seed) meta = { ...seed, empId: null };
+    }
+    if(!meta){ showLoginError('Ce compte n\'est pas reconnu comme un rôle employé de cette appli.'); await auth.signOut(); return; }
+    currentUser = { uid: cred.user.uid, role: meta.role, nom: meta.nom, tourneeId: meta.tourneeId || null, empId: meta.empId || null };
     enterApp();
+    if(currentUser.role==='gerant') migrerEmployesVersBase();
   }catch(e){
-    showLoginError('Connexion refusée — vérifie l\'email et le mot de passe (comptes créés par le gérant dans la console Firebase).');
+    showLoginError('Connexion refusée — vérifie l\'email et le mot de passe.');
   }
 }
 
@@ -865,19 +911,132 @@ function enregistrerRotation(){
 }
 
 function renderGerantEquipe(c){
-  const rows = Object.entries(ROLES_EMPLOYE).map(([email,meta])=>`
-    <tr><td>${esc(meta.nom)}</td><td>${esc(libelleRole(meta.role))}</td><td>${esc(email)}</td></tr>`).join('');
-  c.innerHTML = `
-    <div class="card">
-      <h3 style="margin-top:0">Équipe (${Object.keys(ROLES_EMPLOYE).length} comptes)</h3>
-      <table><thead><tr><th>Nom</th><th>Rôle</th><th>Email</th></tr></thead><tbody>${rows}</tbody></table>
+  db.ref('employes').on('value', snap=>{
+    const employes = snap.val() || {};
+    const rows = Object.entries(employes).map(([id,e])=>`
+      <tr>
+        <td>${esc(e.nom)}</td>
+        <td>${esc(libelleRole(e.role))}${e.tourneeId ? ' ('+esc(e.tourneeId)+')' : ''}</td>
+        <td>${esc(e.authEmail)}</td>
+        <td>${esc(e.tel||'—')}</td>
+        <td>
+          <button class="btn sm ghost" onclick="ouvrirModifierEmploye('${id}')">Modifier</button>
+          <button class="btn sm ghost" style="color:var(--red)" onclick="supprimerEmploye('${id}')">Retirer</button>
+        </td>
+      </tr>`).join('');
+    c.innerHTML = `
+      <div class="card">
+        <button class="btn gold" onclick="ouvrirFormulaireEmploye()">+ Ajouter un employé</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">Équipe (${Object.keys(employes).length} comptes)</h3>
+        <table><thead><tr><th>Nom</th><th>Rôle</th><th>Email</th><th>Téléphone</th><th></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5">Aucun employé</td></tr>'}</tbody></table>
+      </div>
+      <div class="card">
+        <b>Mot de passe oublié ?</b>
+        <p style="font-size:13px;color:var(--grey)">Chaque employé change lui-même son mot de passe depuis « Mon compte » (il lui faut son mot de passe actuel).</p>
+        <p style="font-size:13px;color:var(--grey)">En cas d'oubli : utilise l'outil de réinitialisation installé sur ton ordinateur (dossier <code>Documents\\MeridienAdmin</code>), commande <code>node changer_mot_de_passe.js email@meridien-collecte.app nouveauMotDePasse</code>, puis communique le nouveau mot de passe à l'employé.</p>
+      </div>`;
+  });
+}
+
+function ouvrirFormulaireEmploye(){
+  openModal(`
+    <h3>Ajouter un employé</h3>
+    <div class="formRow"><label>Nom complet</label><input id="eNom" placeholder="ex: Mamadou Diallo" autofocus></div>
+    <div class="formRow"><label>Rôle</label>
+      <select id="eRole" onchange="document.getElementById('eTourneeRow').classList.toggle('hidden', this.value!=='tricycle')">
+        <option value="gerant">Gérant</option>
+        <option value="tricycle" selected>Chauffeur tricycle</option>
+        <option value="camion">Chauffeur camion</option>
+      </select>
     </div>
-    <div class="card">
-      <b>Comment changer un mot de passe</b>
-      <p style="font-size:13px;color:var(--grey)">Chaque employé change lui-même son mot de passe depuis son compte, onglet <b>« Mon compte »</b> — il lui faut son mot de passe actuel.</p>
-      <p style="font-size:13px;color:var(--grey)">Pour des raisons de sécurité Firebase, le gérant ne peut pas changer directement le mot de passe d'un AUTRE compte depuis cette appli : cela nécessiterait une fonction serveur (Cloud Function), qui suppose de passer au plan Firebase payant (Blaze) — volontairement différé pour l'instant.</p>
-      <p style="font-size:13px;color:var(--grey)">En cas de mot de passe oublié : le gérant peut le réinitialiser temporairement depuis la <a href="https://console.firebase.google.com/" target="_blank" rel="noopener">console Firebase</a> (Authentication → sélectionner le compte → Réinitialiser le mot de passe), puis communiquer le nouveau mot de passe à l'employé pour qu'il le change ensuite lui-même ici.</p>
-    </div>`;
+    <div class="formRow" id="eTourneeRow"><label>Tournée</label>
+      <select id="eTournee"><option value="T1">T1</option><option value="T2">T2</option></select>
+    </div>
+    <div class="formRow"><label>Téléphone (optionnel)</label><input id="eTel" placeholder="ex: 622 XX XX XX"></div>
+    <div class="formRow"><label>Mot de passe de connexion</label>
+      <div style="display:flex;gap:8px">
+        <input type="password" id="eMdp" placeholder="8 caractères min." style="flex:1">
+        <button class="btn ghost sm" type="button" onclick="const i=document.getElementById('eMdp'); i.type = i.type==='password'?'text':'password';">Voir</button>
+      </div>
+      <p style="font-size:11.5px;color:var(--grey);margin:5px 0 0">L'employé pourra changer ce mot de passe lui-même ensuite dans « Mon compte ».</p>
+    </div>
+    <div id="eErreur" style="color:var(--red);font-size:13px;margin-bottom:8px;"></div>
+    <button class="btn primary" style="width:100%" onclick="ajouterEmploye()">Ajouter</button>
+    <button class="btn ghost" style="width:100%;margin-top:8px" onclick="closeModal()">Annuler</button>
+  `);
+}
+
+function ajouterEmploye(){
+  const nom = document.getElementById('eNom').value.trim();
+  const role = document.getElementById('eRole').value;
+  const tourneeId = role==='tricycle' ? document.getElementById('eTournee').value : null;
+  const tel = document.getElementById('eTel').value.trim();
+  const mdp = document.getElementById('eMdp').value;
+  const err = document.getElementById('eErreur');
+  err.textContent = '';
+  if(!nom){ err.textContent = 'Le nom est requis.'; return; }
+  if(!mdp || mdp.length < 8){ err.textContent = 'Le mot de passe doit faire au moins 8 caractères.'; return; }
+  if(!isOnline){ err.textContent = 'Connexion internet requise pour créer un compte.'; return; }
+  const authEmail = genererAuthEmail(nom);
+  authSecondaire.createUserWithEmailAndPassword(authEmail, mdp).then(()=>{
+    return authSecondaire.signOut().then(()=>{
+      const id = db.ref('employes').push().key;
+      return db.ref('employes/'+id).set({ nom, role, tourneeId, tel: tel||null, authEmail, creeLe: Date.now() });
+    });
+  }).then(()=>{
+    closeModal();
+    alert('Employé ajouté.\nEmail de connexion : '+authEmail+'\nCommunique-lui cet email + le mot de passe choisi.');
+  }).catch(e=>{
+    err.textContent = "Impossible de créer le compte : "+(e.message||'');
+  });
+}
+
+function ouvrirModifierEmploye(id){
+  db.ref('employes/'+id).once('value').then(snap=>{
+    const emp = snap.val(); if(!emp) return;
+    openModal(`
+      <h3>Modifier l'employé</h3>
+      <div class="formRow"><label>Nom complet</label><input id="meNom" value="${esc(emp.nom)}"></div>
+      <div class="formRow"><label>Rôle</label>
+        <select id="meRole" onchange="document.getElementById('meTourneeRow').classList.toggle('hidden', this.value!=='tricycle')">
+          <option value="gerant" ${emp.role==='gerant'?'selected':''}>Gérant</option>
+          <option value="tricycle" ${emp.role==='tricycle'?'selected':''}>Chauffeur tricycle</option>
+          <option value="camion" ${emp.role==='camion'?'selected':''}>Chauffeur camion</option>
+        </select>
+      </div>
+      <div class="formRow ${emp.role==='tricycle'?'':'hidden'}" id="meTourneeRow"><label>Tournée</label>
+        <select id="meTournee"><option value="T1" ${emp.tourneeId==='T1'?'selected':''}>T1</option><option value="T2" ${emp.tourneeId==='T2'?'selected':''}>T2</option></select>
+      </div>
+      <div class="formRow"><label>Téléphone</label><input id="meTel" value="${esc(emp.tel||'')}"></div>
+      <p style="font-size:11.5px;color:var(--grey)">Email de connexion : <b>${esc(emp.authEmail)}</b> — non modifiable ici. Le mot de passe se change depuis « Mon compte » de l'employé, ou via l'outil admin en cas d'oubli.</p>
+      <button class="btn primary" style="width:100%" onclick="enregistrerModifEmploye('${id}')">Enregistrer</button>
+      <button class="btn ghost" style="width:100%;margin-top:8px" onclick="closeModal()">Annuler</button>
+    `);
+  });
+}
+
+function enregistrerModifEmploye(id){
+  const nom = document.getElementById('meNom').value.trim();
+  const role = document.getElementById('meRole').value;
+  const tourneeId = role==='tricycle' ? document.getElementById('meTournee').value : null;
+  const tel = document.getElementById('meTel').value.trim();
+  if(!nom){ alert('Le nom est requis.'); return; }
+  mettreEnFile({ path:'employes/'+id, mode:'update', data:{ nom, role, tourneeId, tel: tel||null }});
+  closeModal();
+}
+
+function supprimerEmploye(id){
+  if(!confirm('Retirer cet employé ? Il ne pourra plus se connecter à l\'application. (Ses informations sont conservées dans une corbeille technique, rien n\'est définitivement perdu.)')) return;
+  db.ref('employes/'+id).once('value').then(snap=>{
+    const emp = snap.val(); if(!emp) return;
+    const updates = {};
+    updates['employesCorbeille/'+id] = { ...emp, supprimeLe: Date.now() };
+    updates['employes/'+id] = null;
+    mettreEnFile({ path:'/', mode:'update', data: updates });
+  });
 }
 
 function renderMonCompte(c){
