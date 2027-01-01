@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no">
-<meta name="app-version" content="v2026-12-31-2">
+<meta name="app-version" content="v2027-01-01-1">
 <title>Méridien Collecte — Ratoma</title>
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0D1B2A">
@@ -183,7 +183,7 @@ const firebaseConfig = {
   messagingSenderId: "231204293202",
   appId: "1:231204293202:web:4511cd9b4c22a388c86d8b"
 };
-const APP_VERSION_ACTUELLE = "v2026-12-31-2";
+const APP_VERSION_ACTUELLE = "v2027-01-01-1";
 const MOBILE_MONEY_MODE = "manuel"; // "manuel" ou "api" — basculer une fois les identifiants Orange Money/MTN MoMo testés en sandbox
 
 firebase.initializeApp(firebaseConfig);
@@ -519,10 +519,12 @@ const TABS_BY_ROLE = {
   ],
   tricycle: [
     ['matournee','Ma tournée'],
+    ['nouveauclient','+ Nouveau client'],
     ['moncompte','Mon compte']
   ],
   camion: [
     ['rotations','Mes rotations'],
+    ['nouveauclient','+ Nouveau client'],
     ['moncompte','Mon compte']
   ],
   client: [
@@ -580,8 +582,16 @@ function render(){
   const c = document.getElementById('contentArea');
   c.innerHTML = '<p style="color:#888">Chargement…</p>';
   if(currentUser.role==='gerant') renderGerant(activeTab, c);
-  else if(currentUser.role==='tricycle'){ if(activeTab==='moncompte') renderMonCompte(c); else renderTricycle(c); }
-  else if(currentUser.role==='camion'){ if(activeTab==='moncompte') renderMonCompte(c); else renderCamion(c); }
+  else if(currentUser.role==='tricycle'){
+    if(activeTab==='moncompte') renderMonCompte(c);
+    else if(activeTab==='nouveauclient') renderNouveauClient(c);
+    else renderTricycle(c);
+  }
+  else if(currentUser.role==='camion'){
+    if(activeTab==='moncompte') renderMonCompte(c);
+    else if(activeTab==='nouveauclient') renderNouveauClient(c);
+    else renderCamion(c);
+  }
   else if(currentUser.role==='client') renderClient(activeTab, c);
 }
 
@@ -751,6 +761,7 @@ function renderGerantAbonnes(c){
         <td>${esc(f.quartier||'')}</td>
         <td><span class="badge ${f.statutAbonnement==='actif'?'ok':'bad'}">${esc(f.statutAbonnement||'inactif')}</span></td>
         <td>${esc(f.tourneeId||'—')}</td>
+        <td>${esc(f.enregistreParNom||'—')}</td>
         <td><button class="btn sm ghost" onclick="afficherQR('${fid}')">Voir QR</button></td>
       </tr>`).join('');
     c.innerHTML = `
@@ -758,8 +769,8 @@ function renderGerantAbonnes(c){
         <button class="btn gold" onclick="ouvrirFormulaireFoyer()">+ Nouveau foyer abonné</button>
       </div>
       <div class="card">
-        <table><thead><tr><th>Foyer</th><th>Quartier</th><th>Statut</th><th>Tournée</th><th></th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="5">Aucun foyer enregistré</td></tr>'}</tbody></table>
+        <table><thead><tr><th>Foyer</th><th>Quartier</th><th>Statut</th><th>Tournée</th><th>Enregistré par</th><th></th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6">Aucun foyer enregistré</td></tr>'}</tbody></table>
       </div>`;
   });
 }
@@ -811,7 +822,9 @@ function enregistrerFoyer(){
     codeAcces: code,
     lat: gpsFormulaire ? gpsFormulaire.lat : null,
     lng: gpsFormulaire ? gpsFormulaire.lng : null,
-    creeLe: Date.now()
+    creeLe: Date.now(),
+    enregistreParUid: currentUser.uid,
+    enregistreParNom: currentUser.nom
   }});
   mettreEnFile({ path:'tournees/'+tourneeId+'/arrets/'+fid, mode:'set', data:{
     nomFoyer: nom, ordre: Date.now(), statut: 'attente'
@@ -820,6 +833,52 @@ function enregistrerFoyer(){
   closeModal();
   if(isOnline) afficherQR(fid);
   else alert('Foyer enregistré localement, en attente d\'envoi (pas de réseau). Le QR sera affichable une fois synchronisé — rouvre "Voir QR" depuis la liste des abonnés après reconnexion.');
+}
+
+/* ======================================================================
+   "+ NOUVEAU CLIENT" — ouvert à tout employé (tricycle, camion), pas
+   seulement au gérant. Chaque foyer enregistré porte enregistreParUid,
+   ce qui permet de calculer les primes/incentives par employé (un foyer
+   ne compte que s'il est toujours actif après 30 jours, pour éviter
+   qu'un employé inscrive des foyers fictifs juste pour la prime).
+   ====================================================================== */
+const DELAI_INCITATION_JOURS = 30;
+
+function renderNouveauClient(c){
+  db.ref('foyers').orderByChild('enregistreParUid').equalTo(currentUser.uid).on('value', snap=>{
+    const mesFoyers = snap.val() || {};
+    const maintenant = Date.now();
+    const seuilMs = DELAI_INCITATION_JOURS * 24 * 60 * 60 * 1000;
+    const entries = Object.entries(mesFoyers).sort((a,b)=>(b[1].creeLe||0)-(a[1].creeLe||0));
+    const nbEligibles = entries.filter(([,f])=> f.statutAbonnement==='actif' && (maintenant - (f.creeLe||0)) >= seuilMs).length;
+
+    const rows = entries.map(([fid,f])=>{
+      const joursEcoules = Math.floor((maintenant - (f.creeLe||0)) / (24*60*60*1000));
+      const actif = f.statutAbonnement === 'actif';
+      let statutPrime;
+      if(!actif) statutPrime = '<span class="badge bad">Inactif — non éligible</span>';
+      else if(joursEcoules >= DELAI_INCITATION_JOURS) statutPrime = '<span class="badge ok">Éligible (prime)</span>';
+      else statutPrime = '<span class="badge wait">En attente ('+(DELAI_INCITATION_JOURS-joursEcoules)+' j restants)</span>';
+      return `<tr>
+        <td>${esc(f.nom)}</td>
+        <td>${esc(f.quartier||'')}</td>
+        <td>${fmtTs(f.creeLe)}</td>
+        <td>${statutPrime}</td>
+      </tr>`;
+    }).join('');
+
+    c.innerHTML = `
+      <div class="card">
+        <button class="btn gold" style="width:100%" onclick="ouvrirFormulaireFoyer()">+ Enregistrer un nouveau client</button>
+      </div>
+      <div class="card">
+        <b>${entries.length}</b> client(s) enregistré(s) par toi — <b>${nbEligibles}</b> éligible(s) à la prime (actif depuis ${DELAI_INCITATION_JOURS}+ jours)
+      </div>
+      <div class="card">
+        <table><thead><tr><th>Foyer</th><th>Quartier</th><th>Inscrit le</th><th>Statut prime</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="4">Aucun client enregistré pour l\u2019instant.</td></tr>'}</tbody></table>
+      </div>`;
+  });
 }
 
 function afficherQR(fid){

@@ -5,6 +5,7 @@
 
     "foyers": {
       ".read": "auth != null",
+      ".indexOn": ["enregistreParUid"],
       "$foyerId": {
         ".write": "auth != null && (root.child('clientAccess').child(auth.uid).val() == $foyerId || !root.child('clientAccess').child(auth.uid).exists())"
       }
@@ -35,6 +36,16 @@
         ".read": "auth != null && auth.uid == $uid",
         ".write": false
       }
+    },
+
+    "employes": {
+      ".read": "auth != null",
+      ".write": "auth != null"
+    },
+
+    "employesCorbeille": {
+      ".read": "auth != null",
+      ".write": "auth != null"
     }
   }
 }
